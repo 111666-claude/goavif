@@ -15,6 +15,21 @@ type GridTile struct {
 	AV1Bitstream []byte
 }
 
+// GridAlpha describes the alpha auxiliary image attached to a grid
+// primary item. It is a single monochrome AV1 item spanning the whole
+// output canvas, linked to the grid via an auxl iref and marked by an
+// auxC property carrying the alpha URN.
+type GridAlpha struct {
+	// Bitstream is the complete monochrome AV1 stream (sequence header
+	// OBU + frame OBU) for the alpha item.
+	Bitstream []byte
+	// ConfigOBUs is the AV1 sequence-header OBU blob used by av1C.
+	ConfigOBUs []byte
+	// Width / Height are the visible alpha dimensions recorded in ispe.
+	// Zero means "same as the grid output".
+	Width, Height uint32
+}
+
 // GridImage describes an AVIF "grid" container: rows × columns tiles
 // composited into an image of OutputWidth × OutputHeight. TileWidth /
 // TileHeight are the shared coded dimensions of every tile.
@@ -33,6 +48,9 @@ type GridImage struct {
 	// by every tile's av1C property.
 	ConfigOBUs []byte
 	Tiles      []GridTile
+	// Alpha, when non-nil, adds a monochrome auxiliary item carrying
+	// the grid's alpha channel (8-bit only).
+	Alpha *GridAlpha
 }
 
 // BuildGrid assembles an AVIF container whose primary item is a
@@ -53,6 +71,9 @@ func BuildGrid(g GridImage) (*Container, error) {
 	}
 	if g.BitDepth != 8 && g.BitDepth != 10 && g.BitDepth != 12 {
 		return nil, fmt.Errorf("%w: unsupported bit depth %d", ErrInvalid, g.BitDepth)
+	}
+	if g.Alpha != nil && g.BitDepth != 8 {
+		return nil, fmt.Errorf("%w: grid alpha only supported for 8-bit grids", ErrInvalid)
 	}
 
 	ft := &Ftyp{
@@ -98,11 +119,26 @@ func BuildGrid(g GridImage) (*Container, error) {
 		Entries:       infeEntries,
 	}
 
+	// Optional alpha auxiliary item, placed after the tiles.
+	var alphaID uint32
+	if g.Alpha != nil {
+		if len(g.Alpha.Bitstream) == 0 {
+			return nil, fmt.Errorf("%w: grid alpha has empty bitstream", ErrInvalid)
+		}
+		alphaID = uint32(2 + len(g.Tiles))
+		infeEntries = append(infeEntries, &Infe{
+			FullBoxHeader: FullBoxHeader{Version: 2, Flags: 1}, // hidden
+			ItemID:        alphaID,
+			ItemType:      FourCCOf("av01"),
+		})
+		iinf.Entries = infeEntries
+	}
+
 	// Grid item payload — 8-byte 16-bit form, matching our decoder.
 	gridPayload := encodeGridPayload(g)
 
 	// iloc: grid item (gridPayload) + one extent per tile.
-	ilocItems := make([]IlocItem, 0, 1+len(g.Tiles))
+	ilocItems := make([]IlocItem, 0, 2+len(g.Tiles))
 	ilocItems = append(ilocItems, IlocItem{
 		ItemID: gridID,
 		Extents: []IlocExtent{{
@@ -121,6 +157,16 @@ func BuildGrid(g GridImage) (*Container, error) {
 		})
 		offset += uint64(len(t.AV1Bitstream))
 	}
+	if g.Alpha != nil {
+		ilocItems = append(ilocItems, IlocItem{
+			ItemID: alphaID,
+			Extents: []IlocExtent{{
+				Offset: offset,
+				Length: uint64(len(g.Alpha.Bitstream)),
+			}},
+		})
+		offset += uint64(len(g.Alpha.Bitstream))
+	}
 	iloc := &Iloc{
 		FullBoxHeader:  FullBoxHeader{Version: 0},
 		Items:          ilocItems,
@@ -130,13 +176,21 @@ func BuildGrid(g GridImage) (*Container, error) {
 	}
 
 	// iref dimg(grid → tiles) lists tile IDs in raster order.
+	irefEntries := []IrefEntry{{
+		Type:   TypeDimg,
+		FromID: gridID,
+		ToIDs:  tileIDs,
+	}}
+	if g.Alpha != nil {
+		irefEntries = append(irefEntries, IrefEntry{
+			Type:   TypeAuxl,
+			FromID: alphaID,
+			ToIDs:  []uint32{gridID},
+		})
+	}
 	iref := &Iref{
 		FullBoxHeader: FullBoxHeader{Version: 0},
-		Entries: []IrefEntry{{
-			Type:   TypeDimg,
-			FromID: gridID,
-			ToIDs:  tileIDs,
-		}},
+		Entries:       irefEntries,
 	}
 
 	// iprp properties:
@@ -179,6 +233,41 @@ func BuildGrid(g GridImage) (*Container, error) {
 			},
 		})
 	}
+	if g.Alpha != nil {
+		alphaW, alphaH := g.Alpha.Width, g.Alpha.Height
+		if alphaW == 0 {
+			alphaW = g.OutputWidth
+		}
+		if alphaH == 0 {
+			alphaH = g.OutputHeight
+		}
+		alphaIspe := &Ispe{Width: alphaW, Height: alphaH}
+		alphaAv1c := &Av1C{
+			SeqProfile:           av1ProfileFor(8, true /* mono */, 1, 1),
+			SeqLevelIdx0:         1,
+			Monochrome:           1,
+			ChromaSubsamplingX:   1,
+			ChromaSubsamplingY:   1,
+			ChromaSamplePosition: 0,
+			ConfigOBUs:           g.Alpha.ConfigOBUs,
+		}
+		alphaPixi := &Pixi{ChannelBits: []uint8{8}}
+		alphaAuxC := &AuxC{AuxType: "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"}
+		alphaIspeIdx := uint16(len(ipcoProps) + 1)
+		alphaAv1cIdx := alphaIspeIdx + 1
+		alphaPixiIdx := alphaAv1cIdx + 1
+		alphaAuxCIdx := alphaPixiIdx + 1
+		ipcoProps = append(ipcoProps, alphaIspe, alphaAv1c, alphaPixi, alphaAuxC)
+		ipma.Entries = append(ipma.Entries, IpmaEntry{
+			ItemID: alphaID,
+			Associations: []IpmaAssoc{
+				{PropertyIndex: alphaIspeIdx, Essential: false},
+				{PropertyIndex: alphaAv1cIdx, Essential: true},
+				{PropertyIndex: alphaPixiIdx, Essential: false},
+				{PropertyIndex: alphaAuxCIdx, Essential: true},
+			},
+		})
+	}
 
 	ipco := &Ipco{Properties: ipcoProps}
 	iprp := &Iprp{Ipco: ipco, Ipma: []*Ipma{ipma}}
@@ -188,11 +277,14 @@ func BuildGrid(g GridImage) (*Container, error) {
 		Children:      []Box{hdlr, pitm, iloc, iinf, iref, iprp},
 	}
 
-	// mdat = gridPayload || tile0 || tile1 || ...
+	// mdat = gridPayload || tile0 || tile1 || ... || alpha
 	var mdatBuf bytes.Buffer
 	mdatBuf.Write(gridPayload)
 	for _, t := range g.Tiles {
 		mdatBuf.Write(t.AV1Bitstream)
+	}
+	if g.Alpha != nil {
+		mdatBuf.Write(g.Alpha.Bitstream)
 	}
 	mdat := &Mdat{Data: mdatBuf.Bytes()}
 

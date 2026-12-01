@@ -226,6 +226,12 @@ func applyClap(img image.Image, clap *isobmff.Clap) image.Image {
 // image of size output_width × output_height. All tiles must share
 // dimensions — the final row / column are cropped to fit output
 // dimensions when tileW × columns > output_width.
+//
+// When the grid has an 8-bit alpha auxiliary image (auxl iref + auxC
+// alpha URN, per HEIF §6.6.2), the alpha channel is decoded over the
+// same output canvas and composited into image.NRGBA. Grids without
+// alpha — and grids at other bit depths, whose alpha path is not
+// implemented yet — keep the previous opaque image.RGBA output.
 func decodeGridPrimary(ct *isobmff.Container, gridID uint32) (image.Image, error) {
 	gridBytes, err := ct.ItemData(gridID)
 	if err != nil {
@@ -245,6 +251,7 @@ func decodeGridPrimary(ct *isobmff.Container, gridID uint32) (image.Image, error
 	// the output canvas at its row/column offset.
 	tiles := make([]image.Image, len(tileIDs))
 	var tileW, tileH int
+	bitDepth := 0
 	for i, tid := range tileIDs {
 		seq, err := extractSequenceHeader(ct, tid)
 		if err != nil {
@@ -266,6 +273,7 @@ func decodeGridPrimary(ct *isobmff.Container, gridID uint32) (image.Image, error
 		if i == 0 {
 			tileW = img.Bounds().Dx()
 			tileH = img.Bounds().Dy()
+			bitDepth = frame.BitDepth
 		} else if img.Bounds().Dx() != tileW || img.Bounds().Dy() != tileH {
 			return nil, fmt.Errorf("goavif: grid tile %d dims %v differ from first %dx%d",
 				i, img.Bounds(), tileW, tileH)
@@ -278,6 +286,23 @@ func decodeGridPrimary(ct *isobmff.Container, gridID uint32) (image.Image, error
 		dstX := col * tileW
 		dstY := row * tileH
 		pasteClipped(out, t, dstX, dstY, int(grid.OutputWidth), int(grid.OutputHeight))
+	}
+
+	if bitDepth == 8 {
+		// Only the 8-bit grid path carries alpha. Broken references
+		// are fatal so a damaged alpha channel cannot masquerade as an
+		// opaque image; other bit depths keep their previous behavior.
+		alphaID, err := findAlphaItemIDStrict(ct, gridID)
+		if err != nil {
+			return nil, err
+		}
+		if alphaID != 0 {
+			alphaPlane, err := decodeGridAlphaPlane(ct, alphaID, int(grid.OutputWidth), int(grid.OutputHeight))
+			if err != nil {
+				return nil, fmt.Errorf("goavif: grid alpha: %w", err)
+			}
+			return compositeGridNRGBA(out, alphaPlane)
+		}
 	}
 	return out, nil
 }
@@ -1169,6 +1194,19 @@ func findIprp(ct *isobmff.Container) *isobmff.Iprp {
 	return nil
 }
 
+// findIinf returns the iinf box from a parsed Container, or nil.
+func findIinf(ct *isobmff.Container) *isobmff.Iinf {
+	if ct.Meta == nil {
+		return nil
+	}
+	for _, ch := range ct.Meta.Children {
+		if p, ok := ch.(*isobmff.Iinf); ok {
+			return p
+		}
+	}
+	return nil
+}
+
 // DecodeConfig reads the AVIF container from r and returns the image
 // dimensions and a best-effort color model. The full AV1 bitstream is not
 // decoded.
@@ -1412,6 +1450,40 @@ func EncodeGrid(w io.Writer, tiles []image.Image, rows, cols int, outputWidth, o
 		gridTiles[i] = isobmff.GridTile{AV1Bitstream: itemBytes}
 	}
 
+	// 8-bit alpha: encode the alpha plane of the stitched mosaic as a
+	// single monochrome auxiliary item spanning the grid output. The
+	// alpha plane is assembled from each tile's own alpha channel so
+	// tiles carrying different transparency survive.
+	var gridAlpha *isobmff.GridAlpha
+	if !hbd {
+		alphaPlane, hasAlpha := gridAlphaPlane(tiles, tw, th, rows, cols, outputWidth, outputHeight)
+		if hasAlpha {
+			alphaSeqPayload := obu.WriteMonoSequenceHeader(outputWidth, outputHeight)
+			alphaFramePayload := obu.WriteMonoKeyFrameHeader(outputWidth, outputHeight, baseQ)
+			alphaSh, err := obu.ParseSequenceHeader(alphaSeqPayload)
+			if err != nil {
+				return err
+			}
+			alphaFh, _, err := obu.ParseFrameHeaderBytes(alphaFramePayload, alphaSh, nil)
+			if err != nil {
+				return err
+			}
+			alphaTile, err := encoder.WriteIntraOnlyTile(outputWidth, outputHeight, alphaFh, alphaSh, alphaPlane, nil, nil)
+			if err != nil {
+				return fmt.Errorf("goavif: EncodeGrid: alpha: %w", err)
+			}
+			alphaSeqOBU := obu.WrapOBU(1, alphaSeqPayload)
+			alphaFrameBytes := append(append([]byte(nil), alphaFramePayload...), alphaTile...)
+			alphaFrameOBU := obu.WrapOBU(6, alphaFrameBytes)
+			gridAlpha = &isobmff.GridAlpha{
+				Bitstream:  append(append([]byte(nil), alphaSeqOBU...), alphaFrameOBU...),
+				ConfigOBUs: alphaSeqOBU,
+				Width:      uint32(outputWidth),
+				Height:     uint32(outputHeight),
+			}
+		}
+	}
+
 	container, err := isobmff.BuildGrid(isobmff.GridImage{
 		OutputWidth:        uint32(outputWidth),
 		OutputHeight:       uint32(outputHeight),
@@ -1424,12 +1496,53 @@ func EncodeGrid(w io.Writer, tiles []image.Image, rows, cols int, outputWidth, o
 		ChromaSubsamplingY: sh.Color.SubsamplingY,
 		ConfigOBUs:         seqOBU,
 		Tiles:              gridTiles,
+		Alpha:              gridAlpha,
 	})
 	if err != nil {
 		return fmt.Errorf("goavif: EncodeGrid: build: %w", err)
 	}
 	_, err = container.WriteTo(w)
 	return err
+}
+
+// gridAlphaPlane stitches the alpha channels of grid tiles into an
+// outputWidth × outputHeight plane, clipping edge tiles the same way
+// the color mosaic is clipped. It returns hasAlpha=false when every
+// source pixel is fully opaque, so grids without transparency keep
+// their previous opaque encoding.
+func gridAlphaPlane(tiles []image.Image, tw, th, rows, cols, outW, outH int) ([]byte, bool) {
+	hasAlpha := false
+	for _, t := range tiles {
+		if wantAlpha(t, nil) {
+			hasAlpha = true
+			break
+		}
+	}
+	if !hasAlpha {
+		return nil, false
+	}
+	plane := make([]byte, outW*outH)
+	for i, t := range tiles {
+		row := i / cols
+		col := i % cols
+		alpha := imageToAlpha(t)
+		for y := 0; y < th; y++ {
+			dy := row*th + y
+			if dy >= outH {
+				break
+			}
+			for x := 0; x < tw; x++ {
+				dx := col*tw + x
+				if dx >= outW {
+					break
+				}
+				if y*tw+x < len(alpha) {
+					plane[dy*outW+dx] = alpha[y*tw+x]
+				}
+			}
+		}
+	}
+	return plane, true
 }
 
 // finishEncode handles the container assembly shared between the

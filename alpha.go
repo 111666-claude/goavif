@@ -21,9 +21,25 @@ const alphaURN = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
 //  1. an auxl iref whose FromID is the alpha candidate and ToIDs
 //     contains primaryID.
 //  2. the candidate item's associated auxC property carries the alpha URN.
+//
+// Broken references (an auxl pointing at an item that has no iinf
+// entry or no auxC property) are reported as "no alpha" here; callers
+// that must distinguish a genuinely absent alpha from a damaged one
+// use [findAlphaItemIDStrict].
 func findAlphaItemID(ct *isobmff.Container, primaryID uint32) uint32 {
+	id, _ := findAlphaItemIDStrict(ct, primaryID)
+	return id
+}
+
+// findAlphaItemIDStrict is [findAlphaItemID] with error reporting for
+// damaged references. A non-alpha auxiliary type (depth, etc.) is
+// still reported as (0, nil) — the primary simply has no alpha — but
+// an auxl that names a nonexistent item, or an aux item with no auxC
+// at all, returns an error so the decode path cannot silently fall
+// back to an opaque image.
+func findAlphaItemIDStrict(ct *isobmff.Container, primaryID uint32) (uint32, error) {
 	if ct == nil || ct.Meta == nil {
-		return 0
+		return 0, nil
 	}
 	var iref *isobmff.Iref
 	for _, ch := range ct.Meta.Children {
@@ -33,49 +49,68 @@ func findAlphaItemID(ct *isobmff.Container, primaryID uint32) uint32 {
 		}
 	}
 	if iref == nil {
-		return 0
+		return 0, nil
 	}
-	var candidate uint32
+	var candidates []uint32
 	for _, e := range iref.Entries {
 		if e.Type != isobmff.TypeAuxl {
 			continue
 		}
 		for _, to := range e.ToIDs {
 			if to == primaryID {
-				candidate = e.FromID
+				candidates = append(candidates, e.FromID)
 				break
 			}
 		}
-		if candidate != 0 {
-			break
-		}
 	}
-	if candidate == 0 {
-		return 0
+	if len(candidates) == 0 {
+		return 0, nil
 	}
-	// Verify the candidate has an auxC pointing at the alpha URN.
 	iprp := findIprp(ct)
-	if iprp == nil {
-		return 0
-	}
-	for _, m := range iprp.Ipma {
-		for _, e := range m.Entries {
-			if e.ItemID != candidate {
-				continue
-			}
-			for _, a := range e.Associations {
-				if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
+	iinf := findIinf(ct)
+	var diagErr error
+	for _, candidate := range candidates {
+		// Only diagnose a missing item when an iinf is actually
+		// present to check against; a container under construction
+		// in tests may omit it.
+		if iinf != nil && ct.ItemType(candidate) == (isobmff.FourCC{}) {
+			diagErr = fmt.Errorf("goavif: auxl references missing item %d", candidate)
+			continue
+		}
+		if iprp == nil {
+			diagErr = fmt.Errorf("goavif: aux item %d has no iprp properties", candidate)
+			continue
+		}
+		sawAuxC := false
+		isAlpha := false
+		for _, m := range iprp.Ipma {
+			for _, e := range m.Entries {
+				if e.ItemID != candidate {
 					continue
 				}
-				if aux, ok := iprp.Ipco.Properties[a.PropertyIndex-1].(*isobmff.AuxC); ok {
-					if strings.HasPrefix(aux.AuxType, alphaURN) {
-						return candidate
+				for _, a := range e.Associations {
+					if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
+						continue
+					}
+					if aux, ok := iprp.Ipco.Properties[a.PropertyIndex-1].(*isobmff.AuxC); ok {
+						sawAuxC = true
+						if strings.HasPrefix(aux.AuxType, alphaURN) {
+							isAlpha = true
+						}
 					}
 				}
 			}
 		}
+		if isAlpha {
+			return candidate, nil
+		}
+		// An auxiliary item with no auxC at all is malformed; a
+		// non-alpha auxC (depth, gain map, …) is simply not our alpha.
+		if !sawAuxC {
+			diagErr = fmt.Errorf("goavif: aux item %d has no auxC property", candidate)
+		}
 	}
-	return 0
+	return 0, diagErr
 }
 
 // decodeAlphaFrame decodes the auxiliary alpha AV1 item and returns its
@@ -132,6 +167,179 @@ func compositeNRGBA(color, alpha *decoder.Frame) (image.Image, error) {
 		img.Pix[i*4+1] = rgb[i*4+1]
 		img.Pix[i*4+2] = rgb[i*4+2]
 		img.Pix[i*4+3] = alpha.Y[i]
+	}
+	return img, nil
+}
+
+// decodeGridAlphaPlane decodes the alpha auxiliary image referenced by
+// a grid primary item and returns one 8-bit sample per output pixel
+// (row-major, stride = wantW). The auxiliary image may itself be a
+// grid (the HEIF §6.6.2 form used when the alpha channel is tiled) or
+// a plain av01 item. Its visible area must cover exactly the primary
+// grid's output canvas; any mismatch or decode failure is an error so
+// callers never receive an opaque image in place of a broken alpha
+// channel.
+func decodeGridAlphaPlane(ct *isobmff.Container, alphaID uint32, wantW, wantH int) ([]byte, error) {
+	if wantW <= 0 || wantH <= 0 {
+		return nil, fmt.Errorf("goavif: invalid grid output size %dx%d", wantW, wantH)
+	}
+	if ct.ItemType(alphaID) == isobmff.TypeGridItem {
+		return decodeAlphaGrid(ct, alphaID, wantW, wantH)
+	}
+	frame, err := decodeAlphaFrame(ct, alphaID)
+	if err != nil {
+		return nil, fmt.Errorf("goavif: alpha decode: %w", err)
+	}
+	if frame.BitDepth != 8 {
+		return nil, fmt.Errorf("goavif: grid alpha requires an 8-bit plane, got %d", frame.BitDepth)
+	}
+	w, h := frame.Width, frame.Height
+	if iw, ih, ok := primarySpatialExtents(ct, alphaID); ok && int(iw) <= w && int(ih) <= h {
+		// The alpha item's coded frame may be padded to a tile
+		// multiple; ispe carries the visible extent.
+		w, h = int(iw), int(ih)
+	}
+	if w < wantW || h < wantH {
+		return nil, fmt.Errorf("goavif: alpha size %dx%d smaller than grid output %dx%d", w, h, wantW, wantH)
+	}
+	// A larger alpha plane (e.g. one coded frame covering several
+	// grids) is cropped to the primary canvas, matching the color
+	// grid's edge cropping.
+	return copyAlphaPlane(frame, wantW, wantH)
+}
+
+// decodeAlphaGrid decodes a grid-type alpha auxiliary image into the
+// primary grid's output canvas. Tiles are placed in raster order and
+// clipped to the canvas exactly like the color grid path, so edge
+// tiles are cropped identically.
+func decodeAlphaGrid(ct *isobmff.Container, alphaID uint32, wantW, wantH int) ([]byte, error) {
+	gridBytes, err := ct.ItemData(alphaID)
+	if err != nil {
+		return nil, fmt.Errorf("goavif: alpha grid item data: %w", err)
+	}
+	grid, err := isobmff.ParseImageGrid(gridBytes)
+	if err != nil {
+		return nil, fmt.Errorf("goavif: alpha grid: %w", err)
+	}
+	if int(grid.OutputWidth) != wantW || int(grid.OutputHeight) != wantH {
+		return nil, fmt.Errorf("goavif: alpha grid output %dx%d != grid output %dx%d",
+			grid.OutputWidth, grid.OutputHeight, wantW, wantH)
+	}
+	tileIDs := ct.FindDimgTargets(alphaID)
+	expected := int(grid.Rows) * int(grid.Columns)
+	if len(tileIDs) != expected {
+		return nil, fmt.Errorf("goavif: alpha grid has %d tiles, dimg references %d",
+			expected, len(tileIDs))
+	}
+
+	plane := make([]byte, wantW*wantH)
+	var tileW, tileH int
+	for i, tid := range tileIDs {
+		frame, err := decodeAlphaFrame(ct, tid)
+		if err != nil {
+			return nil, fmt.Errorf("goavif: alpha grid tile %d decode: %w", i, err)
+		}
+		if frame.BitDepth != 8 {
+			return nil, fmt.Errorf("goavif: alpha grid tile %d is %d-bit, want 8-bit",
+				i, frame.BitDepth)
+		}
+		if i == 0 {
+			tileW, tileH = frame.Width, frame.Height
+			if tileW <= 0 || tileH <= 0 {
+				return nil, fmt.Errorf("goavif: alpha grid tile 0 has empty dimensions")
+			}
+		} else if frame.Width != tileW || frame.Height != tileH {
+			return nil, fmt.Errorf("goavif: alpha grid tile %d dims %dx%d differ from first %dx%d",
+				i, frame.Width, frame.Height, tileW, tileH)
+		}
+		row := i / int(grid.Columns)
+		col := i % int(grid.Columns)
+		if err := pasteAlphaClipped(plane, wantW, wantH, frame, col*tileW, row*tileH); err != nil {
+			return nil, fmt.Errorf("goavif: alpha grid tile %d: %w", i, err)
+		}
+	}
+	// A mosaic smaller than the declared output would leave a
+	// transparent border that looks like a valid image; reject it.
+	if int(grid.Columns)*tileW < wantW || int(grid.Rows)*tileH < wantH {
+		return nil, fmt.Errorf("goavif: alpha grid tiles cover %dx%d, smaller than output %dx%d",
+			int(grid.Columns)*tileW, int(grid.Rows)*tileH, wantW, wantH)
+	}
+	return plane, nil
+}
+
+// copyAlphaPlane copies the top-left w×h region of frame's luma plane
+// into a tightly-packed alpha buffer. It also enforces that every
+// sample it does not copy (i.e. the rest of the plane) is not relied
+// on; only the requested region is bounds-checked.
+func copyAlphaPlane(frame *decoder.Frame, w, h int) ([]byte, error) {
+	stride := frame.YStride
+	if stride < w {
+		stride = w
+	}
+	if w > frame.Width || h > frame.Height {
+		return nil, fmt.Errorf("goavif: alpha crop %dx%d exceeds plane %dx%d",
+			w, h, frame.Width, frame.Height)
+	}
+	if len(frame.Y) < (h-1)*stride+w {
+		return nil, fmt.Errorf("goavif: alpha plane truncated (%d bytes, need %d)",
+			len(frame.Y), (h-1)*stride+w)
+	}
+	out := make([]byte, w*h)
+	for y := 0; y < h; y++ {
+		copy(out[y*w:(y+1)*w], frame.Y[y*stride:y*stride+w])
+	}
+	return out, nil
+}
+
+// pasteAlphaClipped copies an alpha tile's pixels into dst at
+// (dstX, dstY), clipping to the outW×outH canvas. Truncated tile data
+// is treated as an error rather than zero-filled, so a damaged stream
+// cannot masquerade as a transparent region.
+func pasteAlphaClipped(dst []byte, outW, outH int, frame *decoder.Frame, dstX, dstY int) error {
+	stride := frame.YStride
+	if stride < frame.Width {
+		stride = frame.Width
+	}
+	if frame.Width > 0 && frame.Height > 0 &&
+		len(frame.Y) < (frame.Height-1)*stride+frame.Width {
+		return fmt.Errorf("goavif: alpha grid tile plane truncated (%d bytes)", len(frame.Y))
+	}
+	for y := 0; y < frame.Height; y++ {
+		dy := dstY + y
+		if dy < 0 || dy >= outH {
+			continue
+		}
+		srcRow := y * stride
+		dstRow := dy * outW
+		for x := 0; x < frame.Width; x++ {
+			dx := dstX + x
+			if dx < 0 || dx >= outW {
+				continue
+			}
+			dst[dstRow+dx] = frame.Y[srcRow+x]
+		}
+	}
+	return nil
+}
+
+// compositeGridNRGBA merges the stitched 8-bit color canvas with the
+// alpha plane decoded for a grid primary. The color channels come
+// straight from the RGBA canvas the no-alpha path produces, so adding
+// alpha never changes the reconstructed color pixels.
+func compositeGridNRGBA(color *image.RGBA, alpha []byte) (image.Image, error) {
+	b := color.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if len(alpha) != w*h {
+		return nil, fmt.Errorf("goavif: alpha plane has %d samples, want %d", len(alpha), w*h)
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			ci := color.PixOffset(b.Min.X+x, b.Min.Y+y)
+			pi := img.PixOffset(x, y)
+			copy(img.Pix[pi:pi+4], color.Pix[ci:ci+4])
+			img.Pix[pi+3] = alpha[y*w+x]
+		}
 	}
 	return img, nil
 }
