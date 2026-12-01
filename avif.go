@@ -100,7 +100,7 @@ func Decode(r io.Reader) (image.Image, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyPrimaryPostTransforms(ct, primaryID, img), nil
+		return applyItemPostTransforms(ct, primaryID, img), nil
 	}
 
 	seq, err := extractSequenceHeader(ct, primaryID)
@@ -139,26 +139,27 @@ func Decode(r io.Reader) (image.Image, error) {
 			return nil, err
 		}
 	}
-	return applyPrimaryPostTransforms(ct, primaryID, img), nil
+	return applyItemPostTransforms(ct, primaryID, img), nil
 }
 
-// applyPrimaryPostTransforms honors the primary item's ispe cropping,
+// applyItemPostTransforms honors an item's ispe cropping,
 // clap (clean-aperture) cropping, and irot / imir transform
-// properties. Shared by the single-tile and grid decode paths.
+// properties. Shared by the single-tile and grid decode paths, and by
+// the thumbnail decode path.
 //
 // Per HEIF §6.5.10, the canonical application order is: clap → irot
 // → imir. ispe-based cropping is applied first since it represents
 // the author's declared size vs. our encoder's padded coded frame.
-func applyPrimaryPostTransforms(ct *isobmff.Container, primaryID uint32, img image.Image) image.Image {
-	if iw, ih, ok := primarySpatialExtents(ct, primaryID); ok {
+func applyItemPostTransforms(ct *isobmff.Container, itemID uint32, img image.Image) image.Image {
+	if iw, ih, ok := ct.ItemSpatialExtents(itemID); ok {
 		if int(iw) < img.Bounds().Dx() || int(ih) < img.Bounds().Dy() {
 			img = cropToRect(img, image.Rect(0, 0, int(iw), int(ih)))
 		}
 	}
-	if clap := primaryClap(ct, primaryID); clap != nil {
+	if clap := primaryClap(ct, itemID); clap != nil {
 		img = applyClap(img, clap)
 	}
-	if props := primaryTransformProps(ct, primaryID); len(props) > 0 {
+	if props := primaryTransformProps(ct, itemID); len(props) > 0 {
 		img = applyTransforms(img, props)
 	}
 	return img
@@ -395,34 +396,6 @@ func mirror(img image.Image, flipH bool) image.Image {
 		}
 	}
 	return out
-}
-
-// primarySpatialExtents returns the (width, height) from the primary
-// item's ispe box. The third return value is false when ispe is
-// absent or zero-valued.
-func primarySpatialExtents(ct *isobmff.Container, itemID uint32) (uint32, uint32, bool) {
-	iprp := findIprp(ct)
-	if iprp == nil {
-		return 0, 0, false
-	}
-	for _, m := range iprp.Ipma {
-		for _, e := range m.Entries {
-			if e.ItemID != itemID {
-				continue
-			}
-			for _, a := range e.Associations {
-				if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
-					continue
-				}
-				if ispe, ok := iprp.Ipco.Properties[a.PropertyIndex-1].(*isobmff.Ispe); ok {
-					if ispe.Width > 0 && ispe.Height > 0 {
-						return ispe.Width, ispe.Height, true
-					}
-				}
-			}
-		}
-	}
-	return 0, 0, false
 }
 
 // cropToRect narrows img to rect. For standard library image types

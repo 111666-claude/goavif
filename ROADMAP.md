@@ -212,6 +212,15 @@ Parity with the reference conformance suite.
       DecodeWithRef (including non-sync inter samples); unsupported
       inter modes fall back to repeating the prior frame and signal
       ErrInterPredictionNotImplemented.
+- [x] Thumbnails: `Container.FindThumbnailItemIDs` walks only `thmb`
+      iref edges from the primary item (dropping dangling/self/cyclic
+      targets) and `Container.ItemSpatialExtents` reads an item's ispe.
+      Top-level `ListThumbnails` reports thmb-linked av01 items with
+      dimensions, smallest-first; `DecodeThumbnail` decodes the largest
+      thumbnail within a caller max width/height (smallest fallback).
+      Corrupt or out-of-bounds thumbnail data errors without affecting
+      primary-image decode; files without thumbnails return
+      ErrNoThumbnail.
 
 ## Phase 5 — AV1 encoder: intra-only baseline ✅
 

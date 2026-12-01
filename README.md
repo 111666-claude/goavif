@@ -97,6 +97,28 @@ cfg, _, err := image.DecodeConfig(r)
 // bit depth (color.RGBAModel / color.RGBA64Model).
 ```
 
+### Read embedded thumbnails
+
+AVIF files can carry one or more thumbnail items linked to the primary
+image through `thmb` item references. `ListThumbnails` reports their
+item IDs and declared dimensions without decoding pixels;
+`DecodeThumbnail` decodes the largest thumbnail that fits a caller-
+supplied maximum width/height (falling back to the smallest when
+nothing fits):
+
+```go
+thumbs, err := goavif.ListThumbnails(r)
+// thumbs is sorted smallest-first and only contains thmb-linked,
+// AV1-coded items with a valid ispe — alpha items, grid tiles and
+// unrelated sub-images are excluded.
+
+img, info, err := goavif.DecodeThumbnail(r, 64, 64)
+// info.ItemID/Width/Height describe the chosen item; a corrupt
+// thumbnail errors here while goavif.Decode on the same file still
+// returns the primary image. ErrNoThumbnail is wrapped when the file
+// has no usable thumbnail.
+```
+
 ### Inspect an AVIF with the CLI
 
 ```
@@ -132,6 +154,7 @@ out, _ := built.Encode()
 goavif/
 ├── avif.go              # public API: Decode, DecodeConfig, DecodeAll, Encode
 ├── alpha.go             # auxl iref + auxC URN lookup, NRGBA compositing
+├── thumbnail.go         # thmb iref query + sized thumbnail decode
 ├── sequence.go          # AVIS sample-table walker, DecodeAll
 ├── isobmff/             # ISOBMFF container: boxes, meta, moov, stbl
 ├── av1/
