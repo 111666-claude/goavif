@@ -61,6 +61,9 @@ var (
 	TypeIpco = FourCCOf("ipco")
 	TypeIpma = FourCCOf("ipma")
 	TypeMdat = FourCCOf("mdat")
+	// TypeIdat is the Item Data Box, a meta child holding item bytes that
+	// iloc extents with construction_method 1 point into.
+	TypeIdat = FourCCOf("idat")
 	TypeFree = FourCCOf("free")
 	TypeSkip = FourCCOf("skip")
 	TypeUUID = FourCCOf("uuid")

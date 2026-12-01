@@ -122,6 +122,8 @@ func promoteMetaChildren(m *Meta) error {
 			replaced, err = ParseIprpPromoted(rb.Payload)
 		case TypeIref:
 			replaced, err = ParseIref(rb.Payload)
+		case TypeIdat:
+			replaced, err = ParseIdat(rb.Payload)
 		}
 		if err != nil {
 			return err
@@ -191,6 +193,19 @@ func (ct *Container) findIloc() *Iloc {
 	return nil
 }
 
+// findIdat returns the first Idat box inside a parsed Meta, or nil.
+func (ct *Container) findIdat() *Idat {
+	if ct.Meta == nil {
+		return nil
+	}
+	for _, ch := range ct.Meta.Children {
+		if d, ok := ch.(*Idat); ok {
+			return d
+		}
+	}
+	return nil
+}
+
 // findIinf returns the Iinf box from a parsed Meta, or nil.
 func (ct *Container) findIinf() *Iinf {
 	if ct.Meta == nil {
@@ -230,9 +245,18 @@ func (ct *Container) PrimaryItemID() uint32 {
 	return 0
 }
 
-// ItemData returns the bytes for the given item id by resolving iloc extents
-// against the source file. Only construction_method 0 (file offset into
-// mdat) is supported currently; other methods return [ErrUnsupportedConstruction].
+// ItemData returns the bytes for the given item id by resolving its iloc
+// extents. Two construction methods are supported:
+//
+//   - [ConstructionFileOffset] (0): extents are absolute file offsets into
+//     the top-level mdat.
+//   - [ConstructionIdat] (1): extents are offsets into the idat box carried
+//     inside the associated meta box, resolved as BaseOffset +
+//     extent_offset.
+//
+// Other construction methods return [ErrUnsupportedConstruction]. Every
+// extent is range-checked before any bytes are copied, so an error never
+// yields a partial result, and the total allocation is bounded.
 //
 // The returned slice is a fresh copy safe to retain.
 func (ct *Container) ItemData(itemID uint32) ([]byte, error) {
@@ -250,26 +274,42 @@ func (ct *Container) ItemData(itemID uint32) ([]byte, error) {
 	if item == nil {
 		return nil, fmt.Errorf("%w: item %d not in iloc", ErrInvalid, itemID)
 	}
-	if item.ConstructionMethod != ConstructionFileOffset {
+	switch item.ConstructionMethod {
+	case ConstructionFileOffset:
+		return ct.itemDataFromMdat(itemID, item)
+	case ConstructionIdat:
+		return ct.itemDataFromIdat(itemID, item)
+	default:
 		return nil, fmt.Errorf("%w: item %d uses construction_method %d", ErrUnsupportedConstruction, itemID, item.ConstructionMethod)
 	}
+}
+
+// itemDataFromMdat resolves construction_method 0 extents against the
+// top-level mdat using absolute file offsets.
+func (ct *Container) itemDataFromMdat(itemID uint32, item *IlocItem) ([]byte, error) {
 	if ct.Mdat == nil {
 		return nil, fmt.Errorf("%w: item %d references mdat but none present", ErrInvalid, itemID)
 	}
 
 	var total uint64
 	for _, ex := range item.Extents {
+		if ex.Length > maxItemDataSize-total {
+			return nil, fmt.Errorf("%w: item %d total extent length exceeds %d", ErrInvalid, itemID, maxItemDataSize)
+		}
 		total += ex.Length
 	}
 	out := make([]byte, 0, total)
 	for _, ex := range item.Extents {
-		fileOff := item.BaseOffset + ex.Offset
+		fileOff, ok := addChecked(item.BaseOffset, ex.Offset)
+		if !ok {
+			return nil, fmt.Errorf("%w: item %d extent base+offset overflow", ErrInvalid, itemID)
+		}
 		if fileOff < ct.MdatOffset {
 			return nil, fmt.Errorf("%w: item %d extent offset %d < mdat offset %d", ErrInvalid, itemID, fileOff, ct.MdatOffset)
 		}
 		rel := fileOff - ct.MdatOffset
-		end := rel + ex.Length
-		if end > uint64(len(ct.Mdat.Data)) {
+		end, ok := addChecked(rel, ex.Length)
+		if !ok || end > uint64(len(ct.Mdat.Data)) {
 			return nil, fmt.Errorf("%w: item %d extent runs past mdat (%d..%d of %d)", ErrInvalid, itemID, rel, end, len(ct.Mdat.Data))
 		}
 		out = append(out, ct.Mdat.Data[rel:end]...)
@@ -277,13 +317,77 @@ func (ct *Container) ItemData(itemID uint32) ([]byte, error) {
 	return out, nil
 }
 
+// itemDataFromIdat resolves construction_method 1 extents against the idat
+// box inside the associated meta. Offsets are local to idat: each extent is
+// read at BaseOffset + extent_offset within the idat payload. All ranges are
+// validated before copying so failures return no partial data.
+func (ct *Container) itemDataFromIdat(itemID uint32, item *IlocItem) ([]byte, error) {
+	idat := ct.findIdat()
+	if idat == nil {
+		return nil, fmt.Errorf("%w: item %d references idat but meta has no idat box", ErrInvalid, itemID)
+	}
+	// ISO/IEC 14496-12: data_reference_index must be 0 for idat-relative
+	// construction (there is no data reference for the idat box).
+	if item.DataReferenceIndex != 0 {
+		return nil, fmt.Errorf("%w: item %d idat construction needs data_reference_index 0, got %d", ErrInvalid, itemID, item.DataReferenceIndex)
+	}
+	idatLen := uint64(len(idat.Data))
+
+	// First pass: validate every range and total the length. This keeps
+	// the allocation bounded and guarantees no partial item is returned on
+	// failure.
+	type span struct{ start, end uint64 }
+	spans := make([]span, 0, len(item.Extents))
+	var total uint64
+	for _, ex := range item.Extents {
+		if ex.Length > maxItemDataSize-total {
+			return nil, fmt.Errorf("%w: item %d total extent length exceeds %d", ErrInvalid, itemID, maxItemDataSize)
+		}
+		start, ok := addChecked(item.BaseOffset, ex.Offset)
+		if !ok {
+			return nil, fmt.Errorf("%w: item %d idat extent base+offset overflow", ErrInvalid, itemID)
+		}
+		end, ok := addChecked(start, ex.Length)
+		if !ok {
+			return nil, fmt.Errorf("%w: item %d idat extent end overflow", ErrInvalid, itemID)
+		}
+		if end > idatLen {
+			return nil, fmt.Errorf("%w: item %d idat extent out of range (%d..%d of %d)", ErrInvalid, itemID, start, end, idatLen)
+		}
+		total += ex.Length
+		spans = append(spans, span{start, end})
+	}
+
+	out := make([]byte, 0, total)
+	for _, s := range spans {
+		out = append(out, idat.Data[s.start:s.end]...)
+	}
+	return out, nil
+}
+
+// maxItemDataSize bounds the bytes a single item may resolve to, matching
+// the in-memory box cap used when parsing (see [readRawBox]).
+const maxItemDataSize uint64 = 1 << 30
+
+// addChecked returns a+b and false if the addition wraps around uint64.
+func addChecked(a, b uint64) (uint64, bool) {
+	if b > ^uint64(0)-a {
+		return 0, false
+	}
+	return a + b, true
+}
+
 // ErrUnsupportedConstruction is returned when ItemData encounters a
-// construction method this package does not implement (idat or item-relative).
+// construction method this package does not implement (item-relative).
 var ErrUnsupportedConstruction = fmt.Errorf("%w: unsupported construction_method", ErrInvalid)
 
 // WriteTo serializes the container to w. Boxes are written in this order:
 // ftyp, extras (preserved order), meta, mdat. Iloc offsets inside meta are
 // patched after layout so they resolve correctly against the written mdat.
+//
+// A container whose items live entirely in a meta idat box has no mdat; in
+// that case mdat is omitted and idat-relative extents are written verbatim.
+// A container mixing construction methods still requires its mdat.
 func (ct *Container) WriteTo(w io.Writer) (int64, error) {
 	if ct.Ftyp == nil {
 		return 0, fmt.Errorf("%w: container missing ftyp", ErrInvalid)
@@ -308,16 +412,19 @@ func (ct *Container) WriteTo(w io.Writer) (int64, error) {
 		if err := writeBox(&mdatBuf, ct.Mdat); err != nil {
 			return 0, err
 		}
+	} else if err := ct.checkMdatRequired(); err != nil {
+		return 0, err
 	}
 
-	// Compute the mdat payload offset in the output.
-	headerLenOfMdat := headerLen(uint64(len(ct.Mdat.Data)), TypeMdat)
-	mdatHeaderOff := uint64(ftypBuf.Len()) + uint64(extrasBuf.Len()) + uint64(metaBuf.Len())
-	mdatPayloadOff := mdatHeaderOff + headerLenOfMdat
-
-	// Patch iloc offsets in the serialized meta if they were placeholders
-	// referencing ct.MdatOffset. We re-marshal meta after updating offsets.
 	if ct.Mdat != nil && ct.Meta != nil {
+		// Compute the mdat payload offset in the output.
+		mdatPayloadLen := uint64(len(ct.Mdat.Data))
+		headerLenOfMdat := headerLen(mdatPayloadLen, TypeMdat)
+		mdatHeaderOff := uint64(ftypBuf.Len()) + uint64(extrasBuf.Len()) + uint64(metaBuf.Len())
+		mdatPayloadOff := mdatHeaderOff + headerLenOfMdat
+
+		// Patch iloc offsets in the serialized meta if they were placeholders
+		// referencing ct.MdatOffset. We re-marshal meta after updating offsets.
 		if err := patchIlocOffsetsInMeta(ct.Meta, mdatPayloadOff); err != nil {
 			return 0, err
 		}
@@ -332,10 +439,12 @@ func (ct *Container) WriteTo(w io.Writer) (int64, error) {
 		if newMdatHeaderOff != mdatHeaderOff {
 			return 0, fmt.Errorf("%w: iloc patch changed meta size (widths insufficient?)", ErrInvalid)
 		}
+		// Reflect the final mdat offset on the container for callers that write
+		// and then re-read their own output.
+		ct.MdatOffset = mdatPayloadOff
+	} else {
+		ct.MdatOffset = 0
 	}
-	// Reflect the final mdat offset on the container for callers that write
-	// and then re-read their own output.
-	ct.MdatOffset = mdatPayloadOff
 
 	var n int64
 	write := func(buf []byte) error {
@@ -361,6 +470,22 @@ func (ct *Container) WriteTo(w io.Writer) (int64, error) {
 	return n, nil
 }
 
+// checkMdatRequired fails when an iloc item uses mdat-relative
+// construction (method 0) but the container carries no mdat. Idat-relative
+// items (method 1) need no mdat and are allowed.
+func (ct *Container) checkMdatRequired() error {
+	iloc := ct.findIloc()
+	if iloc == nil {
+		return nil
+	}
+	for _, it := range iloc.Items {
+		if it.ConstructionMethod == ConstructionFileOffset {
+			return fmt.Errorf("%w: item %d references mdat but none present", ErrInvalid, it.ItemID)
+		}
+	}
+	return nil
+}
+
 // patchIlocOffsetsInMeta rewrites the Iloc inside m so every item's effective
 // absolute file offset (BaseOffset + extent.Offset) resolves to a position
 // inside the mdat that starts at mdatPayloadOff.
@@ -370,6 +495,9 @@ func (ct *Container) WriteTo(w io.Writer) (int64, error) {
 // We convert that to an absolute file offset by adding mdatPayloadOff to
 // each extent.Offset while leaving BaseOffset = 0. This keeps iloc semantics
 // simple and predictable.
+//
+// Only [ConstructionFileOffset] items are patched: idat-relative extents
+// use an offset space local to the idat box and must be written verbatim.
 func patchIlocOffsetsInMeta(m *Meta, mdatPayloadOff uint64) error {
 	for _, ch := range m.Children {
 		il, ok := ch.(*Iloc)
@@ -377,6 +505,9 @@ func patchIlocOffsetsInMeta(m *Meta, mdatPayloadOff uint64) error {
 			continue
 		}
 		for i := range il.Items {
+			if il.Items[i].ConstructionMethod != ConstructionFileOffset {
+				continue
+			}
 			for j := range il.Items[i].Extents {
 				// Treat current Offset as mdat-relative.
 				il.Items[i].Extents[j].Offset += mdatPayloadOff
@@ -414,6 +545,9 @@ func (ct *Container) ResetIlocOffsets() {
 			continue
 		}
 		for i := range il.Items {
+			if il.Items[i].ConstructionMethod != ConstructionFileOffset {
+				continue
+			}
 			for j := range il.Items[i].Extents {
 				ex := &il.Items[i].Extents[j]
 				if ex.Offset >= ct.MdatOffset {
