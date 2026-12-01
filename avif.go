@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 
 	"github.com/KarpelesLab/goavif/av1/decoder"
 	"github.com/KarpelesLab/goavif/av1/encoder"
@@ -100,7 +101,7 @@ func Decode(r io.Reader) (image.Image, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyPrimaryPostTransforms(ct, primaryID, img), nil
+		return applyPrimaryPostTransforms(ct, primaryID, img)
 	}
 
 	seq, err := extractSequenceHeader(ct, primaryID)
@@ -139,7 +140,7 @@ func Decode(r io.Reader) (image.Image, error) {
 			return nil, err
 		}
 	}
-	return applyPrimaryPostTransforms(ct, primaryID, img), nil
+	return applyPrimaryPostTransforms(ct, primaryID, img)
 }
 
 // applyPrimaryPostTransforms honors the primary item's ispe cropping,
@@ -149,69 +150,74 @@ func Decode(r io.Reader) (image.Image, error) {
 // Per HEIF §6.5.10, the canonical application order is: clap → irot
 // → imir. ispe-based cropping is applied first since it represents
 // the author's declared size vs. our encoder's padded coded frame.
-func applyPrimaryPostTransforms(ct *isobmff.Container, primaryID uint32, img image.Image) image.Image {
-	if iw, ih, ok := primarySpatialExtents(ct, primaryID); ok {
-		if int(iw) < img.Bounds().Dx() || int(ih) < img.Bounds().Dy() {
-			img = cropToRect(img, image.Rect(0, 0, int(iw), int(ih)))
-		}
-	}
-	if clap := primaryClap(ct, primaryID); clap != nil {
-		img = applyClap(img, clap)
-	}
-	if props := primaryTransformProps(ct, primaryID); len(props) > 0 {
-		img = applyTransforms(img, props)
-	}
-	return img
-}
-
-// primaryClap returns the clap (clean-aperture) property associated
-// with itemID, or nil.
-func primaryClap(ct *isobmff.Container, itemID uint32) *isobmff.Clap {
+//
+// It mirrors the size-only walk in [primarySize], so an image whose
+// DecodeConfig succeeds produces the matching Bounds() here; any
+// invalid property surfaces as an error instead of a mis-sized image.
+func applyPrimaryPostTransforms(ct *isobmff.Container, primaryID uint32, img image.Image) (image.Image, error) {
 	iprp := findIprp(ct)
 	if iprp == nil {
-		return nil
+		return img, nil
 	}
-	for _, m := range iprp.Ipma {
-		for _, e := range m.Entries {
-			if e.ItemID != itemID {
-				continue
+	props, _, err := itemProperties(iprp, primaryID)
+	if err != nil {
+		return nil, err
+	}
+	var ispe *isobmff.Ispe
+	var clap *isobmff.Clap
+	var transforms []isobmff.Box
+	for _, p := range props {
+		switch t := p.(type) {
+		case *isobmff.Ispe:
+			if ispe == nil {
+				ispe = t
 			}
-			for _, a := range e.Associations {
-				if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
-					continue
-				}
-				if c, ok := iprp.Ipco.Properties[a.PropertyIndex-1].(*isobmff.Clap); ok {
-					return c
-				}
+		case *isobmff.Clap:
+			if clap == nil {
+				clap = t
 			}
+		case *isobmff.Irot, *isobmff.Imir:
+			transforms = append(transforms, p)
 		}
 	}
-	return nil
+	if ispe != nil && ispe.Width > 0 && ispe.Height > 0 {
+		// SubImage clips independently per axis, matching DecodeConfig.
+		if int(ispe.Width) < img.Bounds().Dx() || int(ispe.Height) < img.Bounds().Dy() {
+			img = cropToRect(img, image.Rect(0, 0, int(ispe.Width), int(ispe.Height)))
+		}
+	}
+	if clap != nil {
+		b := img.Bounds()
+		if _, _, err := clapSize(clap, int64(b.Dx()), int64(b.Dy())); err != nil {
+			return nil, err
+		}
+		img = applyClap(img, clap)
+	}
+	if len(transforms) > 0 {
+		img = applyTransforms(img, transforms)
+	}
+	return img, nil
 }
 
 // applyClap crops img per HEIF §6.5.10. clap carries rational values
 // for crop width / height / horizontal-offset / vertical-offset; we
 // evaluate them on pixel coordinates and return the resulting
 // sub-image. Fractional results are rounded to the nearest integer.
+// Callers must validate the aperture with [clapSize] first.
 func applyClap(img image.Image, clap *isobmff.Clap) image.Image {
-	if clap.CleanApertureWidthD == 0 || clap.CleanApertureHeightD == 0 ||
-		clap.HorizOffD == 0 || clap.VertOffD == 0 {
-		return img
-	}
 	b := img.Bounds()
 	W := b.Dx()
 	H := b.Dy()
-	// Crop width / height (rounded).
-	cw := int((int64(clap.CleanApertureWidthN) + int64(clap.CleanApertureWidthD)/2) / int64(clap.CleanApertureWidthD))
-	ch := int((int64(clap.CleanApertureHeightN) + int64(clap.CleanApertureHeightD)/2) / int64(clap.CleanApertureHeightD))
-	if cw <= 0 || ch <= 0 || cw > W || ch > H {
+	cw, ch, err := clapSize(clap, int64(W), int64(H))
+	if err != nil {
 		return img
 	}
 	// Crop center: (W-1)/2 + horizOff, (H-1)/2 + vertOff.
-	centerX := (float64(W-1))/2.0 + float64(clap.HorizOffN)/float64(clap.HorizOffD)
-	centerY := (float64(H-1))/2.0 + float64(clap.VertOffN)/float64(clap.VertOffD)
-	x0 := int(centerX - float64(cw-1)/2.0 + 0.5)
-	y0 := int(centerY - float64(ch-1)/2.0 + 0.5)
+	centerX := float64(W-1)/2.0 + float64(clap.HorizOffN)/float64(clap.HorizOffD)
+	centerY := float64(H-1)/2.0 + float64(clap.VertOffN)/float64(clap.VertOffD)
+	// The crop window's top-left, expressed in the coded image.
+	x0 := int(math.Floor(centerX-float64(cw-1)/2.0) + 0.5)
+	y0 := int(math.Floor(centerY-float64(ch-1)/2.0) + 0.5)
 	if x0 < 0 {
 		x0 = 0
 	}
@@ -306,38 +312,6 @@ func pasteClipped(dst *image.RGBA, tile image.Image, dstX, dstY, outW, outH int)
 	}
 }
 
-// primaryTransformProps returns the ordered list of irot / imir
-// transform properties associated with itemID, in the order they
-// appear in the ipma entry.
-func primaryTransformProps(ct *isobmff.Container, itemID uint32) []isobmff.Box {
-	iprp := findIprp(ct)
-	if iprp == nil {
-		return nil
-	}
-	var out []isobmff.Box
-	for _, m := range iprp.Ipma {
-		for _, e := range m.Entries {
-			if e.ItemID != itemID {
-				continue
-			}
-			for _, a := range e.Associations {
-				if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
-					continue
-				}
-				switch p := iprp.Ipco.Properties[a.PropertyIndex-1].(type) {
-				case *isobmff.Irot:
-					if p.Angle != 0 {
-						out = append(out, p)
-					}
-				case *isobmff.Imir:
-					out = append(out, p)
-				}
-			}
-		}
-	}
-	return out
-}
-
 // applyTransforms rebuilds img with irot / imir transforms applied in
 // sequence. Each transform returns a freshly-allocated image of the
 // rotated / mirrored pixels.
@@ -395,34 +369,6 @@ func mirror(img image.Image, flipH bool) image.Image {
 		}
 	}
 	return out
-}
-
-// primarySpatialExtents returns the (width, height) from the primary
-// item's ispe box. The third return value is false when ispe is
-// absent or zero-valued.
-func primarySpatialExtents(ct *isobmff.Container, itemID uint32) (uint32, uint32, bool) {
-	iprp := findIprp(ct)
-	if iprp == nil {
-		return 0, 0, false
-	}
-	for _, m := range iprp.Ipma {
-		for _, e := range m.Entries {
-			if e.ItemID != itemID {
-				continue
-			}
-			for _, a := range e.Associations {
-				if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
-					continue
-				}
-				if ispe, ok := iprp.Ipco.Properties[a.PropertyIndex-1].(*isobmff.Ispe); ok {
-					if ispe.Width > 0 && ispe.Height > 0 {
-						return ispe.Width, ispe.Height, true
-					}
-				}
-			}
-		}
-	}
-	return 0, 0, false
 }
 
 // cropToRect narrows img to rect. For standard library image types
@@ -1199,9 +1145,10 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 		return image.Config{}, err
 	}
 	return image.Config{
-		ColorModel: modelFor(depth, channels),
-		Width:      int(w),
-		Height:     int(h),
+		ColorModel: modelFor(depth, channels, findAlphaItemID(ct, primaryID) != 0,
+			ct.ItemType(primaryID) == isobmff.TypeGridItem),
+		Width:  int(w),
+		Height: int(h),
 	}, nil
 }
 
@@ -1601,89 +1548,244 @@ func finishEncode(w io.Writer, m image.Image, opts *Options,
 	return err
 }
 
-// primaryDims returns the width, height, bit depth per component, and channel
-// count for the given primary item by walking ipco/ipma.
+// primaryDims returns the dimensions [Decode] will produce for the given
+// primary item, plus the bit depth per component and channel count. It
+// resolves the same transform chain Decode applies — ispe, clap, irot,
+// imir — without decoding any pixels.
 func primaryDims(ct *isobmff.Container, itemID uint32) (w, h uint32, depth uint8, channels int, err error) {
-	meta := ct.Meta
-	if meta == nil {
-		return 0, 0, 0, 0, fmt.Errorf("goavif: no meta box")
-	}
-	var iprp *isobmff.Iprp
-	for _, ch := range meta.Children {
-		if p, ok := ch.(*isobmff.Iprp); ok {
-			iprp = p
-			break
-		}
-	}
+	iprp := findIprp(ct)
 	if iprp == nil {
 		return 0, 0, 0, 0, fmt.Errorf("goavif: no iprp box")
 	}
-	var assoc []isobmff.IpmaAssoc
-	for _, m := range iprp.Ipma {
-		for _, e := range m.Entries {
-			if e.ItemID == itemID {
-				assoc = e.Associations
-				break
-			}
-		}
-		if assoc != nil {
-			break
-		}
+	props, ok, err := itemProperties(iprp, itemID)
+	if err != nil {
+		return 0, 0, 0, 0, err
 	}
-	if assoc == nil {
+	if !ok {
 		return 0, 0, 0, 0, fmt.Errorf("goavif: no property associations for item %d", itemID)
 	}
-	channels = 3
-	for _, a := range assoc {
-		if a.PropertyIndex == 0 || int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
-			continue
-		}
-		prop := iprp.Ipco.Properties[a.PropertyIndex-1]
-		switch p := prop.(type) {
-		case *isobmff.Ispe:
-			w, h = p.Width, p.Height
-		case *isobmff.Pixi:
-			if len(p.ChannelBits) > 0 {
-				depth = p.ChannelBits[0]
-				channels = len(p.ChannelBits)
+	depth, channels = pixelInfo(props)
+	w, h, err = primarySize(ct, itemID, props)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return w, h, depth, channels, nil
+}
+
+// itemProperties returns the properties associated with itemID across every
+// ipma box, in association order. The boolean is false when no ipma entry
+// names the item at all. A property_index of 0 means "no property" and is
+// skipped; a nonzero index past the end of ipco is an invalid association.
+func itemProperties(iprp *isobmff.Iprp, itemID uint32) ([]isobmff.Box, bool, error) {
+	var out []isobmff.Box
+	found := false
+	for _, m := range iprp.Ipma {
+		for _, e := range m.Entries {
+			if e.ItemID != itemID {
+				continue
 			}
-		case *isobmff.Av1C:
-			if depth == 0 {
-				switch {
-				case p.TwelveBit == 1:
-					depth = 12
-				case p.HighBitdepth == 1:
-					depth = 10
-				default:
-					depth = 8
+			found = true
+			for _, a := range e.Associations {
+				if a.PropertyIndex == 0 {
+					continue
 				}
-			}
-			if p.Monochrome == 1 {
-				channels = 1
+				if int(a.PropertyIndex) > len(iprp.Ipco.Properties) {
+					return nil, true, fmt.Errorf(
+						"goavif: item %d: invalid property association: property index %d out of range (ipco has %d)",
+						itemID, a.PropertyIndex, len(iprp.Ipco.Properties))
+				}
+				out = append(out, iprp.Ipco.Properties[a.PropertyIndex-1])
 			}
 		}
 	}
-	if w == 0 || h == 0 {
-		return 0, 0, 0, 0, fmt.Errorf("goavif: ispe absent or zero")
+	return out, found, nil
+}
+
+// pixelInfo derives the bit depth and channel count from the first pixi and
+// av1C properties, defaulting to 8-bit 3-channel (what a bare av01 item
+// implies).
+func pixelInfo(props []isobmff.Box) (depth uint8, channels int) {
+	channels = 3
+	var pixi *isobmff.Pixi
+	var av1c *isobmff.Av1C
+	for _, p := range props {
+		switch t := p.(type) {
+		case *isobmff.Pixi:
+			if pixi == nil {
+				pixi = t
+			}
+		case *isobmff.Av1C:
+			if av1c == nil {
+				av1c = t
+			}
+		}
+	}
+	if av1c != nil {
+		switch {
+		case av1c.TwelveBit == 1:
+			depth = 12
+		case av1c.HighBitdepth == 1:
+			depth = 10
+		default:
+			depth = 8
+		}
+		if av1c.Monochrome == 1 {
+			channels = 1
+		}
+	}
+	if pixi != nil && len(pixi.ChannelBits) > 0 {
+		depth = pixi.ChannelBits[0]
+		channels = len(pixi.ChannelBits)
 	}
 	if depth == 0 {
 		depth = 8
 	}
-	return
+	return depth, channels
+}
+
+// maxConfigDimension bounds the dimensions DecodeConfig will accept. AV1
+// codes frames at most 65536 pixels per side, so anything larger is a
+// malformed container; rejecting it here also keeps the size arithmetic and
+// the eventual pixel allocation in Decode within sane bounds.
+const maxConfigDimension = 1 << 20
+
+// primarySize resolves the final width/height for itemID by applying, in
+// order: the base coded size (grid output dimensions for grid items,
+// otherwise ispe), ispe cropping, clap, then irot / imir.
+func primarySize(ct *isobmff.Container, itemID uint32, props []isobmff.Box) (uint32, uint32, error) {
+	var ispe *isobmff.Ispe
+	var clap *isobmff.Clap
+	var transforms []isobmff.Box
+	for _, p := range props {
+		switch t := p.(type) {
+		case *isobmff.Ispe:
+			if ispe == nil {
+				ispe = t
+			}
+		case *isobmff.Clap:
+			if clap == nil {
+				clap = t
+			}
+		case *isobmff.Irot, *isobmff.Imir:
+			transforms = append(transforms, p)
+		}
+	}
+
+	isGrid := ct.ItemType(itemID) == isobmff.TypeGridItem
+	var w, h uint32
+	if isGrid {
+		var err error
+		w, h, err = gridOutputDims(ct, itemID)
+		if err != nil {
+			return 0, 0, err
+		}
+	} else {
+		if ispe == nil || ispe.Width == 0 || ispe.Height == 0 {
+			return 0, 0, fmt.Errorf("%w: ispe absent or zero for item %d", isobmff.ErrInvalid, itemID)
+		}
+		w, h = ispe.Width, ispe.Height
+	}
+
+	// Decode crops a decoded frame to ispe when it is smaller than the coded
+	// frame (SubImage clips, so each axis is independently clamped). For a
+	// grid that means the grid ispe can only shrink the canvas; for a plain
+	// still the base already is ispe.
+	if ispe != nil && ispe.Width > 0 && ispe.Height > 0 {
+		if ispe.Width < w {
+			w = ispe.Width
+		}
+		if ispe.Height < h {
+			h = ispe.Height
+		}
+	}
+
+	if clap != nil {
+		cw, ch, err := clapSize(clap, int64(w), int64(h))
+		if err != nil {
+			return 0, 0, err
+		}
+		w, h = uint32(cw), uint32(ch)
+	}
+
+	// Size depends only on the parity of the rotation sequence: every
+	// irot with an odd quarter-turn swaps the axes.
+	for _, p := range transforms {
+		if t, ok := p.(*isobmff.Irot); ok && t.Angle%2 == 1 {
+			w, h = h, w
+		}
+	}
+
+	if w == 0 || h == 0 || w > maxConfigDimension || h > maxConfigDimension {
+		return 0, 0, fmt.Errorf("goavif: %w: resolved dimensions %dx%d out of range", isobmff.ErrInvalid, w, h)
+	}
+	return w, h, nil
+}
+
+// gridOutputDims returns the composited output size of a grid primary,
+// mirroring the validation decodeGridPrimary performs.
+func gridOutputDims(ct *isobmff.Container, gridID uint32) (uint32, uint32, error) {
+	gridBytes, err := ct.ItemData(gridID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("goavif: grid item data: %w", err)
+	}
+	grid, err := isobmff.ParseImageGrid(gridBytes)
+	if err != nil {
+		return 0, 0, err
+	}
+	expected := int(grid.Rows) * int(grid.Columns)
+	if got := len(ct.FindDimgTargets(gridID)); got != expected {
+		return 0, 0, fmt.Errorf("goavif: grid has %d tiles, dimg references %d", expected, got)
+	}
+	if grid.OutputWidth == 0 || grid.OutputHeight == 0 {
+		return 0, 0, fmt.Errorf("%w: grid output %dx%d is empty", isobmff.ErrInvalid, grid.OutputWidth, grid.OutputHeight)
+	}
+	return grid.OutputWidth, grid.OutputHeight, nil
+}
+
+// clapSize evaluates the clean-aperture rationals against a W×H coded image
+// and returns the resulting crop size. Zero or negative denominators, and
+// apertures that are empty or exceed the coded image, are invalid.
+func clapSize(clap *isobmff.Clap, W, H int64) (int, int, error) {
+	if clap.CleanApertureWidthD <= 0 || clap.CleanApertureHeightD <= 0 ||
+		clap.HorizOffD <= 0 || clap.VertOffD <= 0 {
+		return 0, 0, fmt.Errorf("%w: clap has non-positive denominator", isobmff.ErrInvalid)
+	}
+	cw := (int64(clap.CleanApertureWidthN) + int64(clap.CleanApertureWidthD)/2) / int64(clap.CleanApertureWidthD)
+	ch := (int64(clap.CleanApertureHeightN) + int64(clap.CleanApertureHeightD)/2) / int64(clap.CleanApertureHeightD)
+	if cw <= 0 || ch <= 0 {
+		return 0, 0, fmt.Errorf("%w: clap aperture %dx%d is empty", isobmff.ErrInvalid, cw, ch)
+	}
+	if cw > W || ch > H {
+		return 0, 0, fmt.Errorf("%w: clap aperture %dx%d exceeds image %dx%d", isobmff.ErrInvalid, cw, ch, W, H)
+	}
+	return int(cw), int(ch), nil
 }
 
 // modelFor picks the best-matching image.ColorModel for the given bit depth
 // and channel count.
-func modelFor(depth uint8, channels int) color.Model {
+//
+// Without alpha, [Decode] returns an image.YCbCr for 8-bit stills and an
+// image.RGBA64 for high-bit-depth stills (see [frameToImage]); monochrome
+// stills become image.Gray / image.Gray16. With alpha it returns image.NRGBA
+// / image.NRGBA64. Grid primaries composite into image.RGBA regardless of
+// bit depth today, so they use [color.RGBAModel].
+func modelFor(depth uint8, channels int, hasAlpha, grid bool) color.Model {
 	switch {
+	case grid:
+		// decodeGridPrimary always composites into image.RGBA.
+		return color.RGBAModel
 	case channels == 1 && depth <= 8:
 		return color.GrayModel
 	case channels == 1:
 		return color.Gray16Model
-	case depth <= 8:
+	case hasAlpha && depth <= 8:
 		return color.NRGBAModel
-	default:
+	case hasAlpha:
 		return color.NRGBA64Model
+	case depth <= 8:
+		return color.YCbCrModel
+	default:
+		return color.RGBA64Model
 	}
 }
 
