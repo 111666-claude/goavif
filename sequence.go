@@ -48,9 +48,13 @@ func DecodeAll(r io.Reader) ([]image.Image, []time.Duration, error) {
 		return nil, nil, fmt.Errorf("goavif: sample table: %w", err)
 	}
 
-	timescale := uint32(1000) // ms fallback
-	if mvhd := findMvhd(ct.Moov); mvhd != nil && mvhd.Timescale != 0 {
-		timescale = mvhd.Timescale
+	// Sample durations from stts are expressed in the image track's
+	// media timescale (mdhd), not the movie timescale (mvhd). External
+	// muxers may write an mvhd timescale unrelated to the track, so
+	// interpreting stts with mvhd would scale every frame's duration.
+	timescale, err := mediaTimescale(ct.Moov)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// For AVIS the sequence header lives in an item av1C that the
@@ -90,8 +94,12 @@ func DecodeAll(r io.Reader) ([]image.Image, []time.Duration, error) {
 			// frame and flag the degradation.
 			if errors.Is(err, decoder.ErrInterFrameUnsupported) && i > 0 {
 				sawFallback = true
+				d, derr := ticksToDuration(uint64(s.Duration), timescale)
+				if derr != nil {
+					return nil, nil, fmt.Errorf("goavif: frame %d duration: %w", i, derr)
+				}
 				frames = append(frames, frames[len(frames)-1])
-				durations = append(durations, time.Duration(int64(s.Duration)*int64(time.Second)/int64(timescale)))
+				durations = append(durations, d)
 				continue
 			}
 			return nil, nil, fmt.Errorf("goavif: frame %d decode: %w", i, err)
@@ -111,7 +119,10 @@ func DecodeAll(r io.Reader) ([]image.Image, []time.Duration, error) {
 			}
 		}
 		frames = append(frames, img)
-		d := time.Duration(int64(s.Duration) * int64(time.Second) / int64(timescale))
+		d, derr := ticksToDuration(uint64(s.Duration), timescale)
+		if derr != nil {
+			return nil, nil, fmt.Errorf("goavif: frame %d duration: %w", i, derr)
+		}
 		durations = append(durations, d)
 	}
 	if sawFallback {
@@ -334,7 +345,10 @@ func EncodeAll(w io.Writer, frames []image.Image, delays []time.Duration, opts *
 		if i < len(delays) {
 			delay = delays[i]
 		}
-		ticks := uint32(int64(delay) * int64(timescale) / int64(time.Second))
+		ticks, err := durationToTicks(delay, timescale)
+		if err != nil {
+			return fmt.Errorf("goavif: EncodeAll: frame %d: %w", i, err)
+		}
 		if ticks == 0 {
 			ticks = 1
 		}
@@ -419,15 +433,6 @@ func decodeStill(ct *isobmff.Container) (image.Image, error) {
 		return compositeNRGBA(frame, alpha)
 	}
 	return frameToImage(frame)
-}
-
-func findMvhd(m *isobmff.Moov) *isobmff.Mvhd {
-	for _, ch := range m.Children {
-		if mv, ok := ch.(*isobmff.Mvhd); ok {
-			return mv
-		}
-	}
-	return nil
 }
 
 // avoid unused-import warnings on bytes when the file doesn't end up

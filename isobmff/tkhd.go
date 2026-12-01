@@ -31,21 +31,20 @@ func TkhdDisplaySize(payload []byte) (width, height uint32) {
 }
 
 // FindTkhdDisplaySize walks moov/trak/tkhd in m and returns the
-// display dimensions from the first track's tkhd. Returns (0, 0) if
-// not found.
+// display dimensions from the image track's tkhd (the same track
+// ImageTrackStbl and MediaTimescale select). Returns (0, 0) if not
+// found.
 func FindTkhdDisplaySize(m *Moov) (width, height uint32) {
 	if m == nil {
 		return 0, 0
 	}
-	for _, ch := range m.Children {
-		trak, ok := ch.(*Trak)
-		if !ok {
-			continue
-		}
-		for _, tc := range trak.Children {
-			if rb, ok := tc.(*RawBox); ok && rb.Type == TypeTkhd {
-				return TkhdDisplaySize(rb.Payload)
-			}
+	trak := m.ImageTrack()
+	if trak == nil {
+		return 0, 0
+	}
+	for _, tc := range trak.Children {
+		if rb, ok := tc.(*RawBox); ok && rb.Type == TypeTkhd {
+			return TkhdDisplaySize(rb.Payload)
 		}
 	}
 	return 0, 0

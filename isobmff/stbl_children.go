@@ -1,5 +1,7 @@
 package isobmff
 
+import "fmt"
+
 // Stts is the time-to-sample box (§8.6.1.2). It carries a compact
 // list of (count, delta) pairs from which per-sample presentation
 // times are reconstructed.
@@ -47,12 +49,25 @@ func ParseStts(payload []byte) (*Stts, error) {
 	return s, nil
 }
 
-// SampleDeltas returns a slice of per-sample durations derived from
-// the stts entries. Length equals the total sample count.
-func (s *Stts) SampleDeltas() []uint32 {
-	total := uint32(0)
+// TotalSamples returns the sum of all entry counts, i.e. the number
+// of samples the stts table covers. The sum saturates at MaxUint64
+// so hostile counts cannot wrap to a small value.
+func (s *Stts) TotalSamples() uint64 {
+	var total uint64
 	for _, e := range s.Entries {
-		total += e.Count
+		total += uint64(e.Count)
+	}
+	return total
+}
+
+// SampleDeltas returns a slice of per-sample durations derived from
+// the stts entries. Length equals the total sample count. Callers
+// should compare that length against the sample count from stsz/stsc
+// rather than treating a missing tail as zero duration.
+func (s *Stts) SampleDeltas() ([]uint32, error) {
+	total := s.TotalSamples()
+	if total > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("%w: stts total sample count %d exceeds %d", ErrInvalid, total, uint32(^uint32(0)))
 	}
 	out := make([]uint32, 0, total)
 	for _, e := range s.Entries {
@@ -60,7 +75,7 @@ func (s *Stts) SampleDeltas() []uint32 {
 			out = append(out, e.Delta)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // Stsc is the sample-to-chunk box (§8.7.4). Each entry describes a run

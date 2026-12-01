@@ -12,6 +12,21 @@ func (m *Moov) MarshalPayload() ([]byte, error) {
 	return EncodeChildren(m.Children)
 }
 
+// Mvhd returns the movie header box, or nil. Its Timescale applies to
+// movie-level (mvhd/tkhd) durations only; per-sample stts deltas use
+// the media timescale from the track's mdhd.
+func (m *Moov) Mvhd() *Mvhd {
+	if m == nil {
+		return nil
+	}
+	for _, ch := range m.Children {
+		if mv, ok := ch.(*Mvhd); ok {
+			return mv
+		}
+	}
+	return nil
+}
+
 func ParseMoov(payload []byte) (*Moov, error) {
 	children, err := ReadChildren(payload)
 	if err != nil {
@@ -156,6 +171,73 @@ type Mdia struct {
 
 func (*Mdia) BoxType() FourCC { return TypeMdia }
 
+// Mdia returns the media box of the track, or nil.
+func (t *Trak) Mdia() *Mdia {
+	if t == nil {
+		return nil
+	}
+	for _, ch := range t.Children {
+		if md, ok := ch.(*Mdia); ok {
+			return md
+		}
+	}
+	return nil
+}
+
+// Mdhd returns the media header of the track, or nil when absent. The
+// media header's Timescale is the unit for this track's stts deltas.
+func (t *Trak) Mdhd() *Mdhd {
+	md := t.Mdia()
+	if md == nil {
+		return nil
+	}
+	for _, ch := range md.Children {
+		if mh, ok := ch.(*Mdhd); ok {
+			return mh
+		}
+	}
+	return nil
+}
+
+// Hdlr returns the handler reference box of the media box, or nil.
+func (md *Mdia) Hdlr() *Hdlr {
+	if md == nil {
+		return nil
+	}
+	for _, ch := range md.Children {
+		if h, ok := ch.(*Hdlr); ok {
+			return h
+		}
+	}
+	return nil
+}
+
+// Minf returns the media information box, or nil.
+func (md *Mdia) Minf() *Minf {
+	if md == nil {
+		return nil
+	}
+	for _, ch := range md.Children {
+		if mf, ok := ch.(*Minf); ok {
+			return mf
+		}
+	}
+	return nil
+}
+
+// Stbl returns the sample table box of the media information box, or nil.
+func (mf *Minf) Stbl() *Stbl {
+	if mf == nil {
+		return nil
+	}
+	for _, ch := range mf.Children {
+		if sb, ok := ch.(*Stbl); ok {
+			return sb
+		}
+	}
+	return nil
+}
+
 func (m *Mdia) MarshalPayload() ([]byte, error) {
 	return EncodeChildren(m.Children)
 }
@@ -170,12 +252,32 @@ func ParseMdia(payload []byte) (*Mdia, error) {
 		if !ok {
 			continue
 		}
-		if rb.Type == TypeMinf {
+		switch rb.Type {
+		case TypeMinf:
 			minf, err := ParseMinf(rb.Payload)
 			if err != nil {
 				return nil, err
 			}
 			children[i] = minf
+		case TypeHdlr:
+			// The handler type distinguishes the image track from
+			// other tracks (metadata, hint) in multi-track files.
+			hdlr, err := ParseHdlr(rb.Payload)
+			if err != nil {
+				continue
+			}
+			children[i] = hdlr
+		case TypeMdhd:
+			// mdhd carries the media timescale that stts deltas are
+			// expressed in. A malformed header is left as a RawBox
+			// here so unrelated consumers (e.g. still-image decode)
+			// keep working; MediaTimescale re-parses it and surfaces
+			// the error to sequence decoders instead of guessing.
+			mdhd, err := ParseMdhd(rb.Payload)
+			if err != nil {
+				continue
+			}
+			children[i] = mdhd
 		}
 	}
 	return &Mdia{Children: children}, nil

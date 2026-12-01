@@ -3,6 +3,8 @@ package isobmff
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"math/bits"
 )
 
 // SequenceFrame is one frame in an AVIS image sequence: the AV1
@@ -37,9 +39,15 @@ type Sequence struct {
 	// sequence-header OBU wrapped with its size field) embedded in
 	// av1C. Matches [StillImage.ConfigOBUs].
 	ConfigOBUs []byte
-	// Timescale is the media timescale (ticks per second). Common
+	// Timescale is the media timescale (ticks per second): the unit
+	// for every frame's DurationTicks and for the track's mdhd. Common
 	// choice: 1000 for millisecond precision.
 	Timescale uint32
+	// MovieTimescale, when non-zero, is written into mvhd and used to
+	// express the movie-level durations (mvhd.duration, tkhd.duration).
+	// It defaults to 1000. It does not affect how stts sample deltas
+	// are interpreted — those always use Timescale, matching mdhd.
+	MovieTimescale uint32
 	// Frames is the ordered list of per-frame bitstreams.
 	Frames []SequenceFrame
 }
@@ -67,6 +75,9 @@ func BuildSequence(s Sequence) ([]byte, error) {
 	sampleOffsets := make([]uint32, len(s.Frames)) // mdat-relative offsets
 	sampleSizes := make([]uint32, len(s.Frames))
 	for i, f := range s.Frames {
+		if uint64(mdat.Len()) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: sample %d offset exceeds 32-bit stco range", ErrInvalid, i)
+		}
 		sampleOffsets[i] = uint32(mdat.Len())
 		sampleSizes[i] = uint32(len(f.AV1Bitstream))
 		mdat.Write(f.AV1Bitstream)
@@ -74,6 +85,24 @@ func BuildSequence(s Sequence) ([]byte, error) {
 	totalDuration := uint64(0)
 	for _, f := range s.Frames {
 		totalDuration += uint64(f.DurationTicks)
+	}
+	// mdat-relative offsets are 32-bit in stco. The check inside the
+	// loop above already rejects a sample offset that would overflow;
+	// this final check catches the fully-written length.
+	if uint64(mdat.Len()) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: sequence mdat %d bytes exceeds stco range", ErrInvalid, mdat.Len())
+	}
+
+	// mvhd/tkhd are written as version 0 (32-bit durations), so a media
+	// sequence whose movie duration exceeds 2^32-1 ticks would be
+	// truncated. Reject that rather than emit an invalid movie header.
+	movieTimescale := uint32(1000)
+	if s.MovieTimescale != 0 {
+		movieTimescale = s.MovieTimescale
+	}
+	if movieDuration := rescaleTicks(totalDuration, s.Timescale, movieTimescale); movieDuration > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: movie duration %d ticks at timescale %d exceeds 32-bit mvhd range",
+			ErrInvalid, movieDuration, movieTimescale)
 	}
 
 	// ftyp — AVIS brand.
@@ -251,20 +280,37 @@ func patchIlocPrimaryItem(meta *Meta, mdatPayloadOff uint64) {
 // stco offsets start as mdat-relative and are patched in a second
 // pass once the absolute mdat position is known.
 func buildSequenceMoov(s Sequence, sampleOffsets, sampleSizes []uint32, totalDurationTicks uint64) *Moov {
-	// mvhd.
+	// mvhd — movie header. The movie timescale is independent from the
+	// media timescale; the movie duration is the media-ticks total
+	// rescaled to movie ticks. stts and mdhd keep using the media
+	// timescale. External muxers may choose a different movie
+	// timescale for the same media; DecodeAll follows mdhd, not this.
+	movieTimescale := uint32(1000)
+	if s.MovieTimescale != 0 {
+		movieTimescale = s.MovieTimescale
+	}
+	rescaledDuration := rescaleTicks(totalDurationTicks, s.Timescale, movieTimescale)
+	if rescaledDuration > math.MaxUint32 {
+		// BuildSequence validated this before reaching here; guard
+		// again so a direct caller cannot write a truncated header.
+		rescaledDuration = math.MaxUint32
+	}
+	movieDuration := rescaledDuration
 	mvhd := &Mvhd{
 		FullBoxHeader: FullBoxHeader{Version: 0},
-		Timescale:     s.Timescale,
-		Duration:      totalDurationTicks,
+		Timescale:     movieTimescale,
+		Duration:      movieDuration,
 		Rate:          0x00010000, // 1.0
 		Volume:        0x0100,     // 1.0
 		NextTrackID:   2,
 	}
 
 	// tkhd — track header (version 0, flags=7: enabled|inMovie|inPreview).
-	tkhd := buildTkhd(s.Width, s.Height, totalDurationTicks)
+	tkhd := buildTkhd(s.Width, s.Height, movieDuration)
 
-	// mdhd — media header (same timescale as mvhd for simplicity).
+	// mdhd — media header. Its timescale is what stts sample deltas
+	// are expressed in; keep it in sync with the values written into
+	// stts so decoders scale frame durations correctly.
 	mdhd := buildMdhd(s.Timescale, totalDurationTicks)
 
 	// hdlr — handler_type=pict.
@@ -329,6 +375,21 @@ func buildSequenceMoov(s Sequence, sampleOffsets, sampleSizes []uint32, totalDur
 	trak := &Trak{Children: []Box{tkhd, mdia}}
 
 	return &Moov{Children: []Box{mvhd, trak}}
+}
+
+// rescaleTicks converts a tick count from one timescale to another
+// (ticks * to / from) using a 128-bit intermediate, so the product
+// cannot wrap. A quotient that does not fit uint64 saturates.
+func rescaleTicks(ticks uint64, from, to uint32) uint64 {
+	if from == 0 || ticks == 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(ticks, uint64(to))
+	if hi >= uint64(from) {
+		return math.MaxUint64
+	}
+	q, _ := bits.Div64(hi, lo, uint64(from))
+	return q
 }
 
 // patchSequenceOffsets walks moov.trak.mdia.minf.stbl.stco and adds
@@ -425,20 +486,16 @@ func buildTkhd(width, height uint32, duration uint64) Box {
 }
 
 func buildMdhd(timescale uint32, duration uint64) Box {
-	b := newBuilder()
-	b.writeU8(0) // version
-	b.writeU8(0)
-	b.writeU8(0)
-	b.writeU8(0)
-	b.writeU32(0) // creation_time
-	b.writeU32(0) // modification_time
-	b.writeU32(timescale)
-	b.writeU32(uint32(duration))
-	// language (ISO-639-2/T, 15 bits: 5-bit * 3 letters-0x60). Use
-	// "und" = 0x55C4.
-	b.writeU16(0x55C4)
-	b.writeU16(0) // pre_defined
-	return &RawBox{Type: TypeMdhd, Payload: b.bytes()}
+	// Typed box: MarshalPayload picks version 1 automatically when
+	// the duration does not fit the 32-bit version-0 field.
+	return &Mdhd{
+		FullBoxHeader: FullBoxHeader{Version: 0},
+		Timescale:     timescale,
+		Duration:      duration,
+		// language (ISO-639-2/T, 15 bits: 5-bit * 3 letters-0x60). Use
+		// "und" = 0x55C4.
+		Language: 0x55C4,
+	}
 }
 
 func buildVmhd() Box {
