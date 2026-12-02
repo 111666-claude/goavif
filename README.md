@@ -97,6 +97,34 @@ cfg, _, err := image.DecodeConfig(r)
 // bit depth (color.RGBAModel / color.RGBA64Model).
 ```
 
+### Read and rewrite Exif / XMP
+
+The Exif and XMP items an AVIF links to its primary image through `cdsc`
+item references can be read, replaced, removed and added without decoding
+or disturbing the coded pixels:
+
+```go
+// Read (ExifBlock includes the 4-byte TIFF header offset prefix;
+// TiffHeaderOffset is normally 4).
+md, err := goavif.ReadMetadata(r)
+// md.ExifBlock, md.TiffHeaderOffset, md.XMPData, md.Problems
+
+// Rewrite a complete file. tiffBlock is the raw TIFF block ("II"/"MM"…);
+// the required offset prefix is added automatically.
+err = goavif.ReplaceExifMetadata(in, out, tiffBlock)
+err = goavif.ReplaceXMPMetadata(in, out, xmpPacket)
+err = goavif.RemoveExifMetadata(in, out)
+err = goavif.AddExifMetadata(in, out, tiffBlock) // ErrMetadataExists if present
+```
+
+Unknown items, other item references and box trees are preserved
+byte-for-byte; malformed Exif (bad TIFF offset, truncation, bad byte-order
+mark or magic), wrong MIME types and dangling/illegal references are
+reported explicitly instead of being silently rewritten, and a failed
+mutation never produces partial output. The same operations exist on
+`isobmff.Container` for in-process edits (`PrimaryMetadata`,
+`ReplaceExifMetadata`, …).
+
 ### Inspect an AVIF with the CLI
 
 ```
